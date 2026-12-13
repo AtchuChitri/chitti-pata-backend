@@ -1,0 +1,302 @@
+================================================================================
+CHITTIPATA — PASSBOOK & COLLECTIONS REST API SPECIFICATION
+================================================================================
+
+1. DATABASE DESIGN & PERFORMANCE INDEXES
+--------------------------------------------------------------------------------
+No separate passbook table is required. All Passbook totals, pending-first member
+lists, paid audit trails, and month/year filters are queried directly from the
+existing tables (cycle_installments, monthly_cycles, chitti_groups,
+chitti_tickets, and users) to prevent dual-write sync drift.
+
+Optional Performance Indexes (Run Once in PostgreSQL):
+--------------------------------------------------------------------------------
+-- 1. Speeds up Passbook queries filtered by chit group and payment status
+CREATE INDEX IF NOT EXISTS idx_installments_group_status
+ON cycle_installments (group_id, status);
+
+-- 2. Partial index keeping open/pending rows compact and instant to scan
+CREATE INDEX IF NOT EXISTS idx_installments_pending_only
+ON cycle_installments (group_id, cycle_id)
+WHERE status IN ('PENDING', 'OVERDUE');
+
+-- 3. Speeds up Month / Year date-range filtering on monthly cycles
+CREATE INDEX IF NOT EXISTS idx_monthly_cycles_due_date_group
+ON monthly_cycles (due_date, group_id);
+
+
+2. ENDPOINTS OVERVIEW
+--------------------------------------------------------------------------------
+All endpoints require header: Authorization: Bearer <access_token>
+
+1. GET  /passbook
+   Loads the Passbook screen: To Collect (Pending) vs. Already Collected
+   totals, chit group filter pills, pending members pinned on top, and paid
+   members sorted below—filtered by year, optional month, and optional group_id.
+
+2. POST /installments/{installment_id}/mark-paid
+   Marks an installment PAID (CASH, UPI_MANUAL, or member self-reported UTR)
+   directly from the Passbook or Collection sheet, with optional auto-learning
+   of new UPI handles into users.vpas.
+
+3. POST /chits/{group_id}/cycles/{cycle_number}/match-vpa
+   Batch auto-matches incoming UPI payment records against all registered VPAs
+   (= ANY(users.vpas)) of members with open dues in that cycle.
+
+4. GET  /chits/{group_id}/cycles/{cycle_number}/upi-intent
+   Generates an NPCI-compliant upi://pay deep link (pa, pn, am, cu=INR, tn)
+   for either member installment payment or organizer winner payout.
+
+5. POST /chits/{group_id}/cycles/{cycle_number}/payout
+   Records the auction winner's disbursement UTR (payout_status = 'PAID') and
+   auto-completes the cycle once all member installments are settled.
+
+
+3. DETAILED API CONTRACTS & PAYLOADS
+--------------------------------------------------------------------------------
+
+--------------------------------------------------------------------------------
+ENDPOINT 1: GET /passbook (Organizer & Member Passbook View)
+--------------------------------------------------------------------------------
+Query Parameters:
+- year     (int, optional, default: current year, range: 2020..2100)
+- month    (int, optional, default: current month, range: 1..12; pass null/omit
+            with full_year=true to view all months in the selected year)
+- group_id (UUID, optional, default: null for "All Chits")
+- role     (string, optional, default: "organizer" | "member")
+
+Query Implementation Note:
+- Filter MonthlyCycle.due_date using half-open date bounds
+  (due_date >= first_day AND due_date < next_period_first_day) so PostgreSQL
+  uses idx_monthly_cycles_due_date_group.
+
+Sorting Rules:
+- pending_members (Top Section) : due_date ASC, group_name ASC, ticket_number ASC
+- paid_members (Bottom Section) : paid_at DESC, group_name ASC, ticket_number ASC
+
+Sample Response (200 OK):
+{
+  "filter": {
+    "year": 2026,
+    "month": 12,
+    "group_id": null,
+    "role": "organizer"
+  },
+  "summary": {
+    "to_collect_amount": 31500.00,
+    "pending_count": 4,
+    "already_collected_amount": 158500.00,
+    "paid_count": 36,
+    "total_expected_amount": 190000.00
+  },
+  "chit_filters": [
+    { "group_id": null, "name": "All Chits", "pending_count": 4 },
+    { "group_id": "8f14e45f-ea3c-4c21-9b10-12a4b6c8d901", "name": "Lakshmi Gold", "pending_count": 2 },
+    { "group_id": "3a91c20b-7d4e-41f8-a112-99b8c7d6e504", "name": "Sai Friends", "pending_count": 2 }
+  ],
+  "pending_members": [
+    {
+      "installment_id": "f101a2b3-0007-4000-8000-000000000001",
+      "group_id": "8f14e45f-ea3c-4c21-9b10-12a4b6c8d901",
+      "group_name": "Lakshmi Gold Chit",
+      "cycle_number": 4,
+      "ticket_number": 7,
+      "member_name": "Venkat Rao",
+      "phone": "+919848012345",
+      "base_amount": 5000.00,
+      "dividend_discount": 500.00,
+      "extra_charge": 0.00,
+      "net_payable": 4500.00,
+      "due_date": "2026-12-15",
+      "status": "PENDING"
+    },
+    {
+      "installment_id": "f101a2b3-0004-4000-8000-000000000002",
+      "group_id": "3a91c20b-7d4e-41f8-a112-99b8c7d6e504",
+      "group_name": "Sai Friends Chit",
+      "cycle_number": 7,
+      "ticket_number": 4,
+      "member_name": "Kiran Kumar",
+      "phone": "+919876500112",
+      "base_amount": 20000.00,
+      "dividend_discount": 1800.00,
+      "extra_charge": 0.00,
+      "net_payable": 18200.00,
+      "due_date": "2026-12-18",
+      "status": "PENDING"
+    }
+  ],
+  "paid_members": [
+    {
+      "installment_id": "f101a2b3-0002-4000-8000-000000000003",
+      "group_id": "8f14e45f-ea3c-4c21-9b10-12a4b6c8d901",
+      "group_name": "Lakshmi Gold Chit",
+      "cycle_number": 4,
+      "ticket_number": 2,
+      "member_name": "Suresh Garu",
+      "phone": "+919123456780",
+      "net_payable": 4500.00,
+      "due_date": "2026-12-15",
+      "status": "PAID",
+      "payment_mode": "UPI_AUTO",
+      "paid_via_vpa": "9123456780@ybl",
+      "utr_reference": "634512987012",
+      "paid_at": "2026-12-11T09:30:00Z"
+    }
+  ]
+}
+
+--------------------------------------------------------------------------------
+ENDPOINT 2: POST /installments/{installment_id}/mark-paid
+--------------------------------------------------------------------------------
+Authorization:
+- Organizer (group.owner_id == current_user.id): Allowed for any payment_mode.
+- Ticket Owner (installment.user_id == current_user.id): Allowed only for
+  payment_mode = "UPI_MANUAL" with a valid utr_reference.
+
+Request Body (Cash Example):
+{
+  "payment_mode": "CASH",
+  "paid_via_vpa": null,
+  "utr_reference": null,
+  "learn_vpa": false
+}
+
+Request Body (UPI with New Family VPA Auto-Learn):
+{
+  "payment_mode": "UPI_MANUAL",
+  "paid_via_vpa": "venkat.wife@okaxis",
+  "utr_reference": "634599887766",
+  "learn_vpa": true
+}
+
+Execution Steps:
+1. Return 409 Conflict if installment.status == 'PAID' or utr_reference already
+   exists on another paid row.
+2. Update cycle_installments: status = 'PAID', payment_mode, paid_via_vpa,
+   utr_reference, paid_at = NOW().
+3. If learn_vpa == true and paid_via_vpa is valid, atomically append to
+   users.vpas when cardinality(vpas) < 5 and not already present:
+   UPDATE users
+   SET vpas = array_append(vpas, :vpa)
+   WHERE id = :user_id
+     AND NOT (:vpa = ANY(vpas))
+     AND cardinality(vpas) < 5;
+4. If pending installments == 0 AND monthly_cycles.payout_status == 'PAID',
+   transition monthly_cycles.status to 'COMPLETED'.
+
+Sample Response (200 OK):
+{
+  "installment_id": "f101a2b3-0007-4000-8000-000000000001",
+  "status": "PAID",
+  "payment_mode": "UPI_MANUAL",
+  "paid_via_vpa": "venkat.wife@okaxis",
+  "utr_reference": "634599887766",
+  "paid_at": "2026-12-12T11:45:00Z",
+  "vpa_learned": true,
+  "cycle_status": "COLLECTING"
+}
+
+--------------------------------------------------------------------------------
+ENDPOINT 3: POST /chits/{group_id}/cycles/{cycle_number}/match-vpa
+--------------------------------------------------------------------------------
+Authorization: Organizer only (group.owner_id == current_user.id).
+
+Request Body:
+{
+  "transactions": [
+    {
+      "payer_vpa": "9123456780@ybl",
+      "amount": 4500.00,
+      "utr_reference": "634512987012",
+      "paid_at": "2026-12-11T09:30:00Z"
+    },
+    {
+      "payer_vpa": "unknown.family@okhdfcbank",
+      "amount": 4500.00,
+      "utr_reference": "634512987099",
+      "paid_at": "2026-12-11T10:15:00Z"
+    }
+  ]
+}
+
+Matching Logic:
+- Deduplicate utr_reference against existing paid rows.
+- Normalize payer_vpa to lowercase and match users via :payer_vpa = ANY(vpas).
+- Supports single-ticket exact match (amount == net_payable) and multi-ticket
+  combined match (amount == K * net_payable for a member holding K open tickets).
+- Unmatched VPAs are returned in unmatched[] so the Organizer can link them
+  once via /mark-paid with learn_vpa = true.
+
+Sample Response (200 OK):
+{
+  "matched_count": 1,
+  "unmatched_count": 1,
+  "matched": [
+    {
+      "utr_reference": "634512987012",
+      "payer_vpa": "9123456780@ybl",
+      "ticket_number": 2,
+      "member_name": "Suresh Garu",
+      "amount": 4500.00
+    }
+  ],
+  "unmatched": [
+    {
+      "utr_reference": "634512987099",
+      "payer_vpa": "unknown.family@okhdfcbank",
+      "amount": 4500.00,
+      "reason": "VPA_NOT_LINKED_TO_PENDING_MEMBER"
+    }
+  ]
+}
+
+--------------------------------------------------------------------------------
+ENDPOINT 4: GET /chits/{group_id}/cycles/{cycle_number}/upi-intent
+--------------------------------------------------------------------------------
+Query Parameters:
+- purpose   : "MEMBER_PAY" (default) | "WINNER_PAYOUT"
+- ticket_id : UUID (optional, required if member holds multiple open tickets)
+
+Sample Response (200 OK):
+{
+  "purpose": "MEMBER_PAY",
+  "payee_name": "Ramesh Kumar",
+  "payee_vpa": "ramesh@okicici",
+  "amount": "4500.00",
+  "transaction_note": "LakshmiGold-M4-T07",
+  "upi_uri": "upi://pay?pa=ramesh%40okicici&pn=Ramesh%20Kumar&am=4500.00&cu=INR&tn=LakshmiGold-M4-T07"
+}
+
+--------------------------------------------------------------------------------
+ENDPOINT 5: POST /chits/{group_id}/cycles/{cycle_number}/payout
+--------------------------------------------------------------------------------
+Authorization: Organizer only.
+
+Request Body:
+{
+  "payout_utr": "634588776655"
+}
+
+Sample Response (200 OK):
+{
+  "cycle_id": "a1b2c3d4-1111-2222-3333-444455556666",
+  "cycle_number": 4,
+  "winner_name": "Venkat Rao",
+  "winner_payout_amount": 85000.00,
+  "payout_status": "PAID",
+  "payout_utr": "634588776655",
+  "cycle_status": "COLLECTING"
+}
+
+
+4. HTTP STATUS CODES
+--------------------------------------------------------------------------------
+- 200 OK                  : Passbook loaded, payment recorded, or UPI link built.
+- 400 Bad Request         : Recipient has no primary_vpa set or invalid mode.
+- 401 Unauthorized        : Missing, malformed, or expired Bearer JWT.
+- 403 Forbidden           : Non-organizer attempting an Organizer-only action.
+- 404 Not Found           : Installment, cycle, or group ID not found.
+- 409 Conflict            : Installment already PAID or duplicate utr_reference.
+- 422 Unprocessable Entity: Invalid year/month query params or malformed VPA.
+================================================================================

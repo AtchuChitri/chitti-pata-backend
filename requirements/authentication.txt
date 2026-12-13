@@ -1,0 +1,26 @@
+Flutter App                          FastAPI Backend                       PostgreSQL
+    |                                       |                                   |
+    |-- 1. Enter 10-digit phone ----------->|                                   |
+    |   POST /auth/send-otp                 |                                   |
+    |                                       |-- Normalize to +91XXXXXXXXXX      |
+    |                                       |-- Trigger OTP (Dev: "1234")       |
+    |<-- 200 OK { phone, otp_length: 4 } ---|                                   |
+    |                                       |                                   |
+    |-- 2. Enter 4-digit OTP -------------->|                                   |
+    |   POST /auth/verify-otp               |                                   |
+    |                                       |-- Validate OTP == "1234"          |
+    |                                       |-- SELECT * FROM users ----------->|
+    |                                       |<-- Row (None / Shadow / Active) --|
+    |                                       |-- INSERT or UPDATE users -------->|
+    |                                       |-- INSERT user_sessions (90d) ---->|
+    |<-- 200 OK { tokens, is_new_user,      |                                   |
+    |             is_profile_complete } ----|                                   |
+    |                                       |                                   |
+    |-- [If is_profile_complete == false] ->|                                   |
+    |-- 3. Submit Name + UPI IDs (VPAs) --->|                                   |
+    |   PATCH /users/me (Bearer JWT)        |                                   |
+    |                                       |-- Validate VPA format             |
+    |                                       |-- UPDATE users SET name, vpas --->|
+    |<-- 200 OK { is_profile_complete: true}|                                   |
+    |                                       |                                   |
+    |-- Route to Home Dashboard ----------->|                                   |

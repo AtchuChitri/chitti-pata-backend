@@ -1,0 +1,349 @@
+================================================================================
+CHITTIPATA — FASTAPI + WHATSAPP CLOUD API OTP ARCHITECTURE & IMPLEMENTATION
+================================================================================
+
+1. END-TO-END FLOW OVERVIEW
+--------------------------------------------------------------------------------
+Meta's WhatsApp Cloud API is a message delivery service, not an OTP verifier.
+Your FastAPI backend handles OTP generation, storage, verification, and cleanup:
+
+  [1] Flutter App ---> POST /auth/send-otp {"phone": "9876543210"}
+  [2] FastAPI     ---> Normalizes phone (+919876543210), purges stale rows,
+                       checks 15-min rate limit (max 3 requests).
+  [3] FastAPI     ---> Generates 6-digit OTP via Python `secrets`, computes
+                       HMAC-SHA256 hash, saves row in `otp_requests` (5m TTL).
+  [4] FastAPI     ---> POST https://graph.facebook.com/v27.0/{PHONE_ID}/messages
+                       with approved template (`chittipata_otp`) + Bearer token.
+  [5] WhatsApp    ---> Delivers message with 1-tap "Copy code" button to user.
+  [6] Flutter App ---> POST /auth/verify-otp {"phone": "9876543210", "otp": "..."}
+  [7] FastAPI     ---> Validates hash + expiry + attempt count (< 5), marks/deletes
+                       the OTP row, activates user, and issues JWT + Refresh Token.
+
+
+2. POSTGRESQL SCHEMA (otp_requests TABLE)
+--------------------------------------------------------------------------------
+Run once in PostgreSQL:
+
+CREATE TABLE IF NOT EXISTS otp_requests (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    phone VARCHAR(15) NOT NULL,                     -- Normalized '+91XXXXXXXXXX'
+    otp_hash VARCHAR(64) NOT NULL,                  -- HMAC-SHA256(phone:otp)
+    channel VARCHAR(20) NOT NULL DEFAULT 'whatsapp',
+    attempts INT NOT NULL DEFAULT 0,
+    is_used BOOLEAN NOT NULL DEFAULT FALSE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_otp_requests_phone_created
+ON otp_requests (phone, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_otp_requests_expires_at
+ON otp_requests (expires_at);
+
+
+3. ENVIRONMENT CONFIGURATION (.env)
+--------------------------------------------------------------------------------
+WHATSAPP_ENABLED=true
+WHATSAPP_GRAPH_VERSION=v27.0
+WHATSAPP_PHONE_NUMBER_ID=123456789012345
+WHATSAPP_ACCESS_TOKEN=EAABsbCS1iHgBO...
+WHATSAPP_OTP_TEMPLATE=chittipata_otp
+WHATSAPP_OTP_HAS_COPY_BUTTON=true
+DEV_STATIC_OTP=
+
+
+4. SQLALCHEMY MODEL (app/models.py)
+--------------------------------------------------------------------------------
+import uuid
+from datetime import datetime
+from sqlalchemy import Boolean, DateTime, Integer, String, func
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import Mapped, mapped_column
+from app.database import Base
+
+
+class OtpRequest(Base):
+    __tablename__ = "otp_requests"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    phone: Mapped[str] = mapped_column(String(15), nullable=False, index=True)
+    otp_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    channel: Mapped[str] = mapped_column(String(20), nullable=False, default="whatsapp")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    is_used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+5. WHATSAPP CLOUD API CLIENT (app/services/whatsapp.py)
+--------------------------------------------------------------------------------
+import httpx
+from fastapi import HTTPException, status
+from app.config import settings
+
+
+async def send_whatsapp_otp_message(phone_e164: str, otp_code: str) -> str:
+    """
+    Dispatches an OTP via Meta's WhatsApp Cloud API.
+    - Strips '+' from E.164 phone number (Meta expects '919876543210').
+    - Populates body {{1}} and, if WHATSAPP_OTP_HAS_COPY_BUTTON=true,
+      populates the Copy Code button (sub_type='url', index='0').
+    """
+    recipient = phone_e164.lstrip("+")
+    url = (
+        f"https://graph.facebook.com/{settings.WHATSAPP_GRAPH_VERSION}/"
+        f"{settings.WHATSAPP_PHONE_NUMBER_ID}/messages"
+    )
+
+    components: list[dict] = [
+        {
+            "type": "body",
+            "parameters": [{"type": "text", "text": otp_code}],
+        }
+    ]
+
+    if settings.WHATSAPP_OTP_HAS_COPY_BUTTON:
+        components.append(
+            {
+                "type": "button",
+                "sub_type": "url",
+                "index": "0",
+                "parameters": [{"type": "text", "text": otp_code}],
+            }
+        )
+
+    payload = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": recipient,
+        "type": "template",
+        "template": {
+            "name": settings.WHATSAPP_OTP_TEMPLATE,
+            "language": {"code": "en"},
+            "components": components,
+        },
+    }
+
+    headers = {
+        "Authorization": f"Bearer {settings.WHATSAPP_ACCESS_TOKEN}",
+        "Content-Type": "application/json",
+    }
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        response = await client.post(url, json=payload, headers=headers)
+
+    if response.status_code >= 400:
+        err_data = response.json().get("error", {})
+        if err_data.get("code") == 131026:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This mobile number is not registered on WhatsApp.",
+            )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"WhatsApp delivery failed: {err_data.get('message', 'Unknown Meta API error')}",
+        )
+
+    messages = response.json().get("messages", [])
+    return messages[0]["id"] if messages else ""
+
+
+6. SEND, VERIFY & AUTOMATIC DELETION LOGIC (app/routers/auth.py)
+--------------------------------------------------------------------------------
+How table cleanup works without needing a separate cron job:
+  A) On /send-otp: Deletes all expired rows older than 24 hours across the
+     table (keeping recent rows only long enough to enforce the 15-min rate
+     limit), and invalidates any prior unused OTP for the same phone number.
+  B) On /verify-otp: Deletes the verified OTP row immediately upon successful
+     match so verified codes never linger in PostgreSQL.
+
+import hashlib
+import hmac
+import secrets
+from datetime import datetime, timedelta, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.database import get_db
+from app.models import OtpRequest, User, UserSession
+from app.security import create_access_token, generate_refresh_token, hash_token, normalize_indian_phone
+from app.services.whatsapp import send_whatsapp_otp_message
+
+router = APIRouter(prefix="/auth", tags=["Auth"])
+
+
+class SendOtpRequest(BaseModel):
+    phone: str = Field(..., examples=["9876543210"])
+
+
+class VerifyOtpRequest(BaseModel):
+    phone: str = Field(..., examples=["9876543210"])
+    otp: str = Field(..., min_length=4, max_length=6, examples=["482910"])
+    device_name: str | None = Field(default="Flutter Mobile")
+
+
+def _hash_otp(phone: str, otp: str) -> str:
+    raw = f"{phone}:{otp}".encode("utf-8")
+    return hmac.new(settings.JWT_SECRET_KEY.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+
+
+@router.post("/send-otp")
+async def send_otp(payload: SendOtpRequest, db: AsyncSession = Depends(get_db)):
+    phone = normalize_indian_phone(payload.phone)
+    now = datetime.now(timezone.utc)
+
+    # 1. Auto-cleanup: delete stale OTP records expired more than 1 hour ago
+    await db.execute(
+        delete(OtpRequest).where(OtpRequest.expires_at < now - timedelta(hours=1))
+    )
+
+    # 2. Rate limit: max 3 OTP sends per phone in a rolling 15-minute window
+    window_start = now - timedelta(minutes=15)
+    recent_count_res = await db.execute(
+        select(func.count(OtpRequest.id)).where(
+            OtpRequest.phone == phone,
+            OtpRequest.created_at >= window_start,
+        )
+    )
+    if (recent_count_res.scalar_one() or 0) >= 3:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many OTP requests. Please wait 15 minutes before trying again.",
+        )
+
+    # 3. Mark any previous active OTP for this phone as used so only latest works
+    await db.execute(
+        update(OtpRequest)
+        .where(OtpRequest.phone == phone, OtpRequest.is_used.is_(False))
+        .values(is_used=True)
+    )
+
+    # 4. Generate 6-digit OTP and store HMAC hash with 5-minute TTL
+    if not settings.WHATSAPP_ENABLED and settings.DEV_STATIC_OTP:
+        otp_code = settings.DEV_STATIC_OTP
+    else:
+        otp_code = f"{secrets.randbelow(900000) + 100000}"
+
+    otp_row = OtpRequest(
+        phone=phone,
+        otp_hash=_hash_otp(phone, otp_code),
+        channel="whatsapp",
+        expires_at=now + timedelta(minutes=5),
+    )
+    db.add(otp_row)
+    await db.flush()
+
+    # 5. Send via Meta WhatsApp Cloud API (rolls back DB row if Meta fails)
+    wamid = ""
+    if settings.WHATSAPP_ENABLED:
+        wamid = await send_whatsapp_otp_message(phone, otp_code)
+
+    await db.commit()
+
+    return {
+        "message": "Verification code sent on WhatsApp",
+        "phone": phone,
+        "channel": "whatsapp",
+        "expires_in_seconds": 300,
+        "message_id": wamid,
+    }
+
+
+@router.post("/verify-otp")
+async def verify_otp(payload: VerifyOtpRequest, db: AsyncSession = Depends(get_db)):
+    phone = normalize_indian_phone(payload.phone)
+    now = datetime.now(timezone.utc)
+
+    # 1. Fetch latest active, unexpired OTP for this phone
+    otp_res = await db.execute(
+        select(OtpRequest)
+        .where(
+            OtpRequest.phone == phone,
+            OtpRequest.is_used.is_(False),
+            OtpRequest.expires_at > now,
+        )
+        .order_by(OtpRequest.created_at.desc())
+        .limit(1)
+    )
+    otp_row = otp_res.scalar_one_or_none()
+
+    if not otp_row:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="OTP expired or not found. Please request a new code.",
+        )
+
+    if otp_row.attempts >= 5:
+        await db.delete(otp_row)
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many wrong attempts. Please request a new OTP.",
+        )
+
+    # 2. Constant-time HMAC comparison
+    expected_hash = _hash_otp(phone, payload.otp.strip())
+    if not hmac.compare_digest(otp_row.otp_hash, expected_hash):
+        otp_row.attempts += 1
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid verification code.",
+        )
+
+    # 3. Delete verified OTP row immediately from PostgreSQL
+    await db.delete(otp_row)
+
+    # 4. Unified Signup + Login (activates Shadow Users automatically)
+    user_res = await db.execute(select(User).where(User.phone == phone))
+    user = user_res.scalar_one_or_none()
+
+    if not user:
+        user = User(phone=phone, is_verified=True, last_login_at=now)
+        db.add(user)
+        await db.flush()
+    else:
+        user.is_verified = True
+        user.last_login_at = now
+
+    # 5. Issue 30-min Access JWT + 90-day Refresh Token
+    access_token = create_access_token(str(user.id))
+    raw_refresh = generate_refresh_token()
+
+    db.add(
+        UserSession(
+            user_id=user.id,
+            refresh_token_hash=hash_token(raw_refresh),
+            device_name=payload.device_name,
+            expires_at=now + timedelta(days=90),
+        )
+    )
+    await db.commit()
+
+    return {
+        "access_token": access_token,
+        "refresh_token": raw_refresh,
+        "token_type": "bearer",
+        "is_new_user": not bool(user.name),
+        "user": {
+            "id": str(user.id),
+            "phone": user.phone,
+            "name": user.name,
+            "vpas": user.vpas,
+        },
+    }
+
+
+7. SECURITY & PRODUCTION CHECKLIST
+--------------------------------------------------------------------------------
+- Never store raw OTP digits in PostgreSQL; store only HMAC-SHA256 hashes.
+- Use Permanent System User Tokens in WHATSAPP_ACCESS_TOKEN (never 24h tokens).
+- If Meta returns error code 131026, the user's phone has no WhatsApp account.
+- Deleting verified OTP rows immediately and purging expired rows on /send-otp
+  keeps `otp_requests` near-zero size on free-tier PostgreSQL without cron jobs.
+================================================================================

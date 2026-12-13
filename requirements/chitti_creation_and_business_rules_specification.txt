@@ -1,0 +1,230 @@
+================================================================================
+CHITTIPATA — CHIT GROUP CREATION & BUSINESS RULES SPECIFICATION
+================================================================================
+
+1. OVERVIEW & ARCHITECTURE PRINCIPLES
+--------------------------------------------------------------------------------
+- Single Account, Dual Role: A single phone number (+91XXXXXXXXXX) can act as 
+  an Organizer (creating and managing chits) and as a Member (joining chits) 
+  simultaneously.
+- Ticket-Based Membership: Members are linked to chit groups via "tickets" 
+  (chitti_tickets). Separating tickets from users allows one person to hold 
+  multiple chits/slots in the same group (e.g., Ticket #2 and Ticket #3) while 
+  tracking monthly payments and auction wins per ticket.
+- Shadow User Pattern: When an Organizer adds a member who has not yet 
+  installed the app, the backend automatically creates an unverified user record 
+  (is_verified = FALSE). When that member later registers via OTP, their 
+  account activates and automatically displays all assigned chit groups.
+- Exact Financial Precision: All monetary fields use PostgreSQL NUMERIC(12, 2) 
+  and Python Decimal to eliminate floating-point rounding discrepancies.
+
+
+2. CORE CHIT PARAMETERS & BUSINESS RULES
+--------------------------------------------------------------------------------
+A. Pool & Installment Math (Example: ₹1,00,000 Chit)
+   - total_amount        : Total chit pool value (e.g., ₹1,00,000.00).
+   - total_months        : Total duration in months AND total member ticket 
+                           slots (e.g., 20 months = 20 tickets, range: 2–120).
+   - base_monthly_amount : Base installment per ticket before dividends 
+                           (e.g., ₹5,000.00).
+   - MANDATORY INVARIANT : total_amount MUST equal 
+                           (total_months * base_monthly_amount).
+
+B. Chit Type Rules (chit_type)
+   1. DIVIDEND_DISTRIBUTE:
+      - Each month, members bid a discount amount (auction bid).
+      - Net Dividend Pool = Auction Bid Amount - Organizer Commission.
+      - Per-Ticket Dividend = Net Dividend Pool / total_months.
+      - Next Installment Payable = base_monthly_amount - Per-Ticket Dividend.
+   2. EXTRA_AUCTION:
+      - Every member pays the full base_monthly_amount every month without 
+        dividend deductions.
+      - Accumulated auction discounts/surplus are pooled to conduct an extra 
+        bonus auction/draw during the chit cycle.
+
+C. Organizer Commission Rules (commission_mode)
+   1. PERCENTAGE:
+      - Organizer deducts a fixed percentage of total_amount every auction month 
+        (e.g., 5.00% of ₹1,00,000 = ₹5,000/month).
+      - Validation: 0 < commission_percentage <= 50.00.
+   2. FIRST_CHIT_FREE:
+      - Organizer receives the full Month 1 pool (₹1,00,000) without any 
+        auction or dividend deduction.
+      - From Month 2 onward, Organizer charges 0% commission.
+      - Validation: commission_percentage MUST be 0.00.
+      - Auto-Assignment: Ticket #1 is automatically reserved for owner_id with 
+        is_owner_first_chit = TRUE, has_won_auction = TRUE, won_in_month = 1.
+
+D. Auction & Schedule Rules
+   - min_auction_amount : Minimum discount bid required to open an auction 
+                          (must satisfy 0 <= min_auction_amount < total_amount).
+   - auction_day        : Day of month auction occurs (1 to 28, avoiding Feb 
+                          29/30/31 calendar edge cases).
+   - payment_due_day    : Day of month member installments are due (1 to 28).
+   - Ticket Win Rule    : Each ticket can win the auction only ONCE during the 
+                          entire chit lifecycle (has_won_auction = TRUE).
+
+
+3. CHIT LIFECYCLE & STATUS TRANSITIONS
+--------------------------------------------------------------------------------
+- DRAFT     : Chit is created, but fewer than total_months tickets are filled. 
+              Organizer can add, remove, or reassign member tickets.
+- ACTIVE    : All total_months tickets are assigned (or Organizer explicitly 
+              locks and activates the group). Monthly auctions & collections 
+              begin.
+- COMPLETED : All total_months cycles and payouts are settled.
+- CANCELLED : Group terminated prior to activation.
+
+
+4. DATABASE SCHEMA & CONSTRAINTS (POSTGRESQL)
+--------------------------------------------------------------------------------
+Table 1: chitti_groups
+- id                    UUID PRIMARY KEY DEFAULT gen_random_uuid()
+- owner_id              UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT
+- name                  VARCHAR(120) NOT NULL
+- total_amount          NUMERIC(12, 2) NOT NULL CHECK (total_amount > 0)
+- total_months          INT NOT NULL CHECK (total_months BETWEEN 2 AND 120)
+- base_monthly_amount   NUMERIC(12, 2) NOT NULL CHECK (base_monthly_amount > 0)
+- chit_type             VARCHAR(30) NOT NULL CHECK (chit_type IN ('DIVIDEND_DISTRIBUTE', 'EXTRA_AUCTION'))
+- commission_mode       VARCHAR(30) NOT NULL CHECK (commission_mode IN ('PERCENTAGE', 'FIRST_CHIT_FREE'))
+- commission_percentage NUMERIC(5, 2) NOT NULL DEFAULT 0.00 CHECK (commission_percentage BETWEEN 0 AND 50)
+- min_auction_amount    NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (min_auction_amount >= 0)
+- start_date            DATE NOT NULL
+- auction_day           INT NOT NULL DEFAULT 10 CHECK (auction_day BETWEEN 1 AND 28)
+- payment_due_day       INT NOT NULL DEFAULT 15 CHECK (payment_due_day BETWEEN 1 AND 28)
+- status                VARCHAR(20) NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT', 'ACTIVE', 'COMPLETED', 'CANCELLED'))
+- created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
+- updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
+- Constraints:
+  * chk_chit_total_math : total_amount = total_months * base_monthly_amount
+  * chk_commission_rule : (commission_mode = 'PERCENTAGE' AND commission_percentage > 0) OR
+                          (commission_mode = 'FIRST_CHIT_FREE' AND commission_percentage = 0)
+  * chk_min_auction_cap : min_auction_amount < total_amount
+
+Table 2: chitti_tickets
+- id                  UUID PRIMARY KEY DEFAULT gen_random_uuid()
+- group_id            UUID NOT NULL REFERENCES chitti_groups(id) ON DELETE CASCADE
+- user_id             UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT
+- ticket_number       INT NOT NULL CHECK (ticket_number >= 1)
+- member_alias        VARCHAR(100)
+- has_won_auction     BOOLEAN NOT NULL DEFAULT FALSE
+- won_in_month        INT CHECK (won_in_month >= 1)
+- is_owner_first_chit BOOLEAN NOT NULL DEFAULT FALSE
+- status              VARCHAR(20) NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REPLACED', 'DEFAULTED'))
+- joined_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+- Constraints:
+  * uq_group_ticket_number : UNIQUE (group_id, ticket_number)
+
+
+5. REST API SPECIFICATION (CHIT CREATION & MANAGEMENT)
+--------------------------------------------------------------------------------
+All endpoints require header: Authorization: Bearer <access_token>
+
+Endpoint 1: POST /chits (Create Chit Group & Link Initial Members)
+- Atomic Transaction Steps:
+  1. Validate pool math, commission rules, min auction cap, and ticket bounds.
+  2. Insert chitti_groups row with owner_id = current_user.id.
+  3. If commission_mode == 'FIRST_CHIT_FREE', auto-assign Ticket #1 to owner_id.
+  4. Normalize all member phones to +91XXXXXXXXXX; batch-lookup existing users 
+     and insert Shadow Users (is_verified = FALSE) for new phone numbers.
+  5. Insert chitti_tickets rows; set group status to ACTIVE if all 
+     total_months slots are filled, else DRAFT.
+  6. Commit transaction and return HTTP 201 Created.
+
+- Sample Request JSON:
+  {
+    "name": "Lakshmi Gold Chit",
+    "total_amount": 100000,
+    "total_months": 20,
+    "base_monthly_amount": 5000,
+    "chit_type": "DIVIDEND_DISTRIBUTE",
+    "commission_mode": "PERCENTAGE",
+    "commission_percentage": 5.0,
+    "min_auction_amount": 5000,
+    "start_date": "2026-12-10",
+    "auction_day": 10,
+    "payment_due_day": 15,
+    "members": [
+      { "ticket_number": 1, "phone": "9876543210", "alias": "Ramesh (Self)" },
+      { "ticket_number": 2, "phone": "9123456780", "alias": "Suresh Garu" },
+      { "ticket_number": 3, "phone": "9123456780", "alias": "Suresh Garu (2nd Chit)" }
+    ]
+  }
+
+- Sample Response JSON (201 Created):
+  {
+    "id": "8f14e45f-ea3c-4c21-9b10-12a4b6c8d901",
+    "name": "Lakshmi Gold Chit",
+    "role": "ORGANIZER",
+    "status": "DRAFT",
+    "total_amount": 100000.00,
+    "total_months": 20,
+    "base_monthly_amount": 5000.00,
+    "chit_type": "DIVIDEND_DISTRIBUTE",
+    "commission_mode": "PERCENTAGE",
+    "commission_percentage": 5.00,
+    "commission_amount_per_month": 5000.00,
+    "min_auction_amount": 5000.00,
+    "start_date": "2026-12-10",
+    "auction_day": 10,
+    "payment_due_day": 15,
+    "filled_slots": 3,
+    "remaining_slots": 17,
+    "tickets": [
+      {
+        "id": "c1a2b3d4-...",
+        "ticket_number": 1,
+        "user_id": "b3b1e8c4-...",
+        "phone": "+919876543210",
+        "display_name": "Ramesh Kumar",
+        "is_verified_user": true,
+        "is_owner_first_chit": false,
+        "has_won_auction": false
+      },
+      {
+        "id": "e5f6a7b8-...",
+        "ticket_number": 2,
+        "user_id": "d9e8f7a6-...",
+        "phone": "+919123456780",
+        "display_name": "Suresh Garu",
+        "is_verified_user": false,
+        "is_owner_first_chit": false,
+        "has_won_auction": false
+      }
+    ]
+  }
+
+Endpoint 2: GET /chits (Home Dashboard Feed)
+- Query Param: ?role=all | organizing | joined
+- Returns aggregated monthly summary (to_collect as Organizer, my_due as 
+  Member) and list of active/draft chit groups with user's role badge.
+
+Endpoint 3: GET /chits/{group_id} (Chit Group Details & Roster)
+- Accessible by group owner or any member holding a ticket in the group.
+- Returns full group rules, commission math, and sorted ticket roster.
+
+Endpoint 4: POST /chits/{group_id}/members (Add Member Tickets to Draft Group)
+- Organizer-only. Validates available ticket numbers (1..total_months), 
+  resolves or creates Shadow Users, and inserts new chitti_tickets rows.
+
+Endpoint 5: DELETE /chits/{group_id}/tickets/{ticket_id} (Remove Draft Ticket)
+- Organizer-only. Allowed only while group status is DRAFT (cannot delete 
+  Ticket #1 if is_owner_first_chit = TRUE under FIRST_CHIT_FREE mode).
+
+Endpoint 6: POST /chits/{group_id}/activate (Lock Roster & Start Chit)
+- Organizer-only. Verifies filled_slots == total_months and transitions 
+  chitti_groups.status from DRAFT to ACTIVE.
+
+
+6. ERROR HANDLING & HTTP STATUS CODES
+--------------------------------------------------------------------------------
+- 201 Created             : Chit group created successfully.
+- 400 Bad Request         : Group is already ACTIVE (cannot modify roster) or 
+                            not all ticket slots are filled during activation.
+- 401 Unauthorized        : Missing, invalid, or expired Bearer access token.
+- 403 Forbidden           : Non-owner attempting an Organizer-only action.
+- 404 Not Found           : Group ID or Ticket ID does not exist.
+- 409 Conflict            : Duplicate ticket_number in the same chit group.
+- 422 Unprocessable Entity: Math mismatch (total_amount != months * base), 
+                            invalid commission rules, or invalid Indian phone.
+================================================================================

@@ -1,0 +1,444 @@
+================================================================================
+CHITTIPATA — COMPLETE POSTGRESQL SCHEMA & REST API SPECIFICATION
+================================================================================
+
+1. OVERVIEW & ARCHITECTURE PRINCIPLES
+--------------------------------------------------------------------------------
+- Single Account, Dual Role: One Indian mobile number (+91XXXXXXXXXX) acts as 
+  both Organizer (creating/managing chits) and Member (joining chits) without 
+  separate logins.
+- Shadow User Pattern: Adding contacts who have not installed the app creates 
+  unverified user rows (is_verified = FALSE) that auto-activate on first OTP 
+  verification and inherit all assigned chit groups.
+- Multi-VPA Payment Matching: Users can store up to 5 UPI handles (vpas TEXT[]). 
+  vpas[0] is the Primary payout VPA; all listed VPAs auto-match incoming 
+  installments, and new family VPAs can be learned on first manual match.
+- Ticket-Based Membership: Members link to groups via chitti_tickets, allowing 
+  one person to hold multiple tickets in the same chit group.
+- Financial Precision: All monetary columns use PostgreSQL NUMERIC(12, 2) and 
+  Python Decimal to eliminate floating-point rounding discrepancies.
+
+
+2. COMPLETE POSTGRESQL SCHEMA (schema.sql)
+--------------------------------------------------------------------------------
+-- Enable UUID generation
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+
+-- Shared trigger function to auto-update updated_at timestamps
+CREATE OR REPLACE FUNCTION set_updated_at()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.updated_at = NOW();
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- 2.1 USERS
+CREATE TABLE IF NOT EXISTS users (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    phone VARCHAR(15) NOT NULL UNIQUE,               -- Normalized '+91XXXXXXXXXX'
+    name VARCHAR(100),                               -- NULL for unverified shadow users
+    vpas TEXT[] NOT NULL DEFAULT '{}',               -- Index 0 = Primary payout VPA
+    is_verified BOOLEAN NOT NULL DEFAULT FALSE,      -- FALSE until first OTP login
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    fcm_token TEXT[] NOT NULL DEFAULT '{}',
+    last_login_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT chk_vpas_max_5 CHECK (cardinality(vpas) <= 5)
+);
+
+CREATE INDEX IF NOT EXISTS idx_users_vpas_gin ON users USING GIN (vpas);
+
+CREATE TRIGGER trg_users_updated_at
+BEFORE UPDATE ON users
+FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- 2.2 USER SESSIONS (90-Day Biometric Refresh Tokens)
+CREATE TABLE IF NOT EXISTS user_sessions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    refresh_token_hash VARCHAR(64) NOT NULL UNIQUE,  -- SHA-256 hash of raw token
+    device_name VARCHAR(100),
+    is_revoked BOOLEAN NOT NULL DEFAULT FALSE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user_id ON user_sessions(user_id);
+
+-- 2.3 CHITTI GROUPS
+CREATE TABLE IF NOT EXISTS chitti_groups (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    owner_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    name VARCHAR(120) NOT NULL,
+
+    -- Pool & Installment Math
+    total_amount NUMERIC(12, 2) NOT NULL CHECK (total_amount > 0),
+    total_months INT NOT NULL CHECK (total_months BETWEEN 2 AND 120),
+    base_monthly_amount NUMERIC(12, 2) NOT NULL CHECK (base_monthly_amount > 0),
+
+    -- Chit Type & Commission Rules
+    chit_type VARCHAR(30) NOT NULL CHECK (chit_type IN ('DIVIDEND_DISTRIBUTE', 'EXTRA_AUCTION')),
+    commission_mode VARCHAR(30) NOT NULL CHECK (commission_mode IN ('PERCENTAGE', 'FIRST_CHIT_FREE')),
+    commission_percentage NUMERIC(5, 2) NOT NULL DEFAULT 0.00 CHECK (commission_percentage BETWEEN 0 AND 50),
+    min_auction_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (min_auction_amount >= 0),
+
+    -- Extra Auction (Reduce Months) & Remainder Carry-Forward Pool
+    surplus_pool_balance NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (surplus_pool_balance >= 0),
+    months_reduced INT NOT NULL DEFAULT 0 CHECK (months_reduced >= 0),
+
+    -- Schedule & Lifecycle
+    start_date DATE NOT NULL,
+    auction_day INT NOT NULL DEFAULT 10 CHECK (auction_day BETWEEN 1 AND 28),
+    payment_due_day INT NOT NULL DEFAULT 15 CHECK (payment_due_day BETWEEN 1 AND 28),
+    status VARCHAR(20) NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT', 'ACTIVE', 'COMPLETED', 'CANCELLED')),
+
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT chk_chit_total_math CHECK (total_amount = total_months * base_monthly_amount),
+    CONSTRAINT chk_commission_rule CHECK (
+        (commission_mode = 'PERCENTAGE' AND commission_percentage > 0) OR
+        (commission_mode = 'FIRST_CHIT_FREE' AND commission_percentage = 0)
+    ),
+    CONSTRAINT chk_min_auction_cap CHECK (min_auction_amount < total_amount)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chitti_groups_owner_id ON chitti_groups(owner_id);
+
+CREATE TRIGGER trg_chitti_groups_updated_at
+BEFORE UPDATE ON chitti_groups
+FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- 2.4 CHITTI TICKETS
+CREATE TABLE IF NOT EXISTS chitti_tickets (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    group_id UUID NOT NULL REFERENCES chitti_groups(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    ticket_number INT NOT NULL CHECK (ticket_number >= 1),
+    member_alias VARCHAR(100),
+
+    has_won_auction BOOLEAN NOT NULL DEFAULT FALSE,
+    won_in_month INT CHECK (won_in_month >= 1),
+    is_owner_first_chit BOOLEAN NOT NULL DEFAULT FALSE,
+
+    status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REPLACED', 'DEFAULTED')),
+    joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT uq_group_ticket_number UNIQUE (group_id, ticket_number)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chitti_tickets_group_id ON chitti_tickets(group_id);
+CREATE INDEX IF NOT EXISTS idx_chitti_tickets_user_id ON chitti_tickets(user_id);
+
+-- 2.5 MONTHLY CYCLES (Regular Monthly Auctions + Extra Bonus Auctions)
+CREATE TABLE IF NOT EXISTS monthly_cycles (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    group_id UUID NOT NULL REFERENCES chitti_groups(id) ON DELETE CASCADE,
+    cycle_number INT NOT NULL CHECK (cycle_number >= 1),
+    is_extra_auction BOOLEAN NOT NULL DEFAULT FALSE,
+
+    winning_ticket_id UUID NOT NULL REFERENCES chitti_tickets(id) ON DELETE RESTRICT,
+    winning_bid_amount NUMERIC(12, 2) NOT NULL CHECK (winning_bid_amount >= 0),
+    commission_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (commission_amount >= 0),
+    net_surplus_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (net_surplus_amount >= 0),
+
+    dividend_per_ticket NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (dividend_per_ticket >= 0),
+    extra_charge_per_ticket NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (extra_charge_per_ticket >= 0),
+    net_payable_per_ticket NUMERIC(12, 2) NOT NULL CHECK (net_payable_per_ticket >= 0),
+    winner_payout_amount NUMERIC(12, 2) NOT NULL CHECK (winner_payout_amount > 0),
+
+    payout_status VARCHAR(20) NOT NULL DEFAULT 'PENDING' CHECK (payout_status IN ('PENDING', 'PAID')),
+    payout_utr VARCHAR(100),
+    payout_paid_at TIMESTAMPTZ,
+
+    auction_date DATE NOT NULL DEFAULT CURRENT_DATE,
+    due_date DATE NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'COLLECTING' CHECK (status IN ('COLLECTING', 'COMPLETED')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT uq_group_cycle_type UNIQUE (group_id, cycle_number, is_extra_auction)
+);
+
+CREATE INDEX IF NOT EXISTS idx_monthly_cycles_group_id ON monthly_cycles(group_id);
+
+-- 2.6 CYCLE INSTALLMENTS (Collection Ledger & Multi-VPA Payment Tracking)
+CREATE TABLE IF NOT EXISTS cycle_installments (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    cycle_id UUID NOT NULL REFERENCES monthly_cycles(id) ON DELETE CASCADE,
+    group_id UUID NOT NULL REFERENCES chitti_groups(id) ON DELETE CASCADE,
+    ticket_id UUID NOT NULL REFERENCES chitti_tickets(id) ON DELETE RESTRICT,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+
+    base_amount NUMERIC(12, 2) NOT NULL,
+    dividend_discount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    extra_charge NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    net_payable NUMERIC(12, 2) NOT NULL,
+
+    status VARCHAR(20) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'PAID', 'OVERDUE')),
+    payment_mode VARCHAR(20) CHECK (payment_mode IN ('UPI_AUTO', 'UPI_MANUAL', 'CASH', 'SELF_ORGANIZER')),
+    paid_via_vpa VARCHAR(100),
+    utr_reference VARCHAR(100),
+    paid_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT uq_cycle_ticket_installment UNIQUE (cycle_id, ticket_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cycle_installments_cycle_id ON cycle_installments(cycle_id);
+CREATE INDEX IF NOT EXISTS idx_cycle_installments_user_status ON cycle_installments(user_id, status);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_installments_utr_not_null
+ON cycle_installments(utr_reference)
+WHERE utr_reference IS NOT NULL;
+
+
+3. BUSINESS RULES SUMMARY
+--------------------------------------------------------------------------------
+A. Chit Creation & Lifecycle:
+   - total_amount MUST equal total_months * base_monthly_amount.
+   - Status starts as DRAFT if filled_slots < total_months, or ACTIVE if all 
+     slots are filled upon creation.
+   - Organizer can add/remove members in DRAFT mode and lock via /activate.
+   - Under FIRST_CHIT_FREE, Ticket #1 is auto-reserved for owner_id, Month 1 
+     awards the full pool with 0 bid & 0 commission, and commission_percentage 
+     is 0% for all subsequent months.
+
+B. Auction Math (DIVIDEND_DISTRIBUTE vs EXTRA_AUCTION):
+   - Winner Payout = total_amount - winning_bid_amount.
+   - Owner Commission = total_amount * (commission_percentage / 100) if 
+     PERCENTAGE, else 0.
+   - DIVIDEND_DISTRIBUTE:
+     * net_surplus = winning_bid_amount - commission_amount.
+     * dividend_per_ticket = FLOOR(net_surplus / total_months).
+     * net_payable_per_ticket = base_monthly_amount - dividend_per_ticket.
+     * Fractional remainder carries forward into surplus_pool_balance.
+   - EXTRA_AUCTION (Reduce Months):
+     * Members pay full base_monthly_amount every regular month.
+     * net_surplus = winning_bid_amount - commission_amount accumulates in 
+       surplus_pool_balance.
+     * Once surplus_pool_balance >= (winner_payout + commission), Organizer can 
+       trigger an Extra Bonus Auction (is_extra_auction = true), deducting from 
+       surplus_pool_balance and reducing effective chit duration by 1 month.
+
+C. Final-Month Commission Shortfall Rule:
+   - When only 1 unwon ticket remains, winning_bid_amount may be 0 (or less 
+     than commission_amount).
+   - Shortfall = commission_amount - winning_bid_amount (or required_pool - 
+     surplus_pool_balance on final EXTRA_AUCTION close-out).
+   - extra_charge_per_ticket = CEIL(Shortfall / total_months), added to every 
+     ticket's final installment so both winner and organizer are paid in full.
+
+
+4. REST API SPECIFICATION & PAYLOAD CONTRACTS
+--------------------------------------------------------------------------------
+Project Layout:
+  app/
+  ├── config.py
+  ├── database.py
+  ├── models.py
+  ├── schemas.py
+  ├── security.py
+  ├── main.py
+  └── routers/
+      ├── auth.py          (/auth/*, /users/*)
+      ├── chits.py         (/chits/*)
+      ├── auctions.py      (/chits/{group_id}/auctions/*)
+      └── collections.py   (/chits/{group_id}/cycles/*, /installments/*, /passbook)
+
+--------------------------------------------------------------------------------
+MODULE A: AUTH & MULTI-VPA PROFILE (app/routers/auth.py)
+--------------------------------------------------------------------------------
+1. POST /auth/send-otp (Public)
+   Request:  { "phone": "9876543210" }
+   Response: { "message": "OTP sent successfully", "phone": "+919876543210", "otp_length": 4 }
+
+2. POST /auth/verify-otp (Public — Unified Signup + Login)
+   Request:
+   {
+     "phone": "9876543210",
+     "otp": "1234",
+     "device_name": "iPhone 15",
+     "fcm_token": "optional_token"
+   }
+   Response (200 OK):
+   {
+     "access_token": "<jwt>",
+     "refresh_token": "<90_day_token>",
+     "token_type": "bearer",
+     "expires_in_days": 90,
+     "is_new_user": true,
+     "user": {
+       "id": "uuid",
+       "phone": "+919876543210",
+       "name": null,
+       "vpas": [],
+       "primary_vpa": null,
+       "is_verified": true,
+       "is_profile_complete": false
+     }
+   }
+
+3. POST /auth/refresh (Public — Refresh Token)
+   Request:  { "refresh_token": "<90_day_token>" }
+   Response: { "access_token": "<new_jwt>", "token_type": "bearer" }
+
+4. POST /auth/logout (Public — Refresh Token)
+   Request:  { "refresh_token": "<90_day_token>" }
+   Response: { "message": "Logged out successfully" }
+
+5. GET /users/me (Bearer JWT)
+   Response: UserResponse object with vpas[] and primary_vpa (vpas[0]).
+
+6. PATCH /users/me (Bearer JWT)
+   Request:
+   {
+     "name": "Ramesh Kumar",
+     "vpas": ["ramesh@okicici", "9876543210@ybl"]
+   }
+   Response: Updated UserResponse with is_profile_complete: true.
+
+7. GET /users/lookup?phone=9848012345 (Bearer JWT)
+   Response: { "found": true, "phone": "+919848012345", "name": "Venkat Rao", "is_verified": true }
+
+--------------------------------------------------------------------------------
+MODULE B: CHIT CREATION, ROSTER & DASHBOARD (app/routers/chits.py)
+--------------------------------------------------------------------------------
+8. POST /chits (Bearer JWT — Create Chit Group & Link Initial Members)
+   Request:
+   {
+     "name": "Lakshmi Gold Chit",
+     "total_amount": 100000,
+     "total_months": 20,
+     "base_monthly_amount": 5000,
+     "chit_type": "DIVIDEND_DISTRIBUTE",
+     "commission_mode": "PERCENTAGE",
+     "commission_percentage": 5.0,
+     "min_auction_amount": 5000,
+     "start_date": "2026-12-10",
+     "auction_day": 10,
+     "payment_due_day": 15,
+     "members": [
+       { "ticket_number": 1, "phone": "9876543210", "alias": "Ramesh (Self)" },
+       { "ticket_number": 2, "phone": "9123456780", "alias": "Suresh Garu" }
+     ]
+   }
+   Response (201 Created): Group summary with status ("DRAFT" or "ACTIVE"), 
+   filled_slots, remaining_slots, and tickets[].
+
+9. GET /chits?role=all|organizing|joined (Bearer JWT — Home Dashboard)
+   Response: Aggregated monthly summary (to_collect, my_due), active/upcoming 
+   live_auctions[], and list of user's chit groups with role badges.
+
+10. GET /chits/{group_id} (Bearer JWT)
+    Response: Full group rules, surplus_pool_balance, months_reduced, and 
+    sorted ticket roster.
+
+11. POST /chits/{group_id}/members (Organizer — Add Members to DRAFT Group)
+    Request:
+    {
+      "members": [
+        { "ticket_number": 3, "phone": "9123456780", "alias": "Suresh (2nd Chit)" }
+      ]
+    }
+
+12. DELETE /chits/{group_id}/tickets/{ticket_id} (Organizer — Free DRAFT Slot)
+    Response: 204 No Content.
+
+13. POST /chits/{group_id}/activate (Organizer — Lock Roster & Go LIVE)
+    Requires filled_slots == total_months. Transitions status DRAFT -> ACTIVE.
+
+--------------------------------------------------------------------------------
+MODULE C: MONTHLY & EXTRA AUCTIONS (app/routers/auctions.py)
+--------------------------------------------------------------------------------
+14. POST /chits/{group_id}/auctions/preview (Organizer — Dry-Run Math)
+    Request:
+    {
+      "cycle_number": 4,
+      "winning_ticket_id": "uuid",
+      "winning_bid_amount": 15000,
+      "is_extra_auction": false
+    }
+    Response: AuctionSettlementPreview with winner_payout_amount, 
+    commission_amount, dividend_per_ticket, extra_charge_per_ticket, 
+    net_payable_per_ticket, updated_surplus_pool, and can_trigger_extra_auction.
+
+15. POST /chits/{group_id}/auctions (Organizer — Confirm Auction & Generate Dues)
+    Request: Same as /preview (plus optional auction_date, due_date).
+    Execution:
+    - Inserts monthly_cycles row.
+    - Marks winning ticket has_won_auction = TRUE, won_in_month = cycle_number.
+    - Updates group surplus_pool_balance and months_reduced.
+    - Generates cycle_installments rows for all active tickets (auto-marking 
+      Organizer's own tickets as PAID / SELF_ORGANIZER).
+    - Auto-completes group if 0 unwon tickets remain.
+
+--------------------------------------------------------------------------------
+MODULE D: COLLECTIONS, UPI INTENTS & MULTI-VPA MATCHING (app/routers/collections.py)
+--------------------------------------------------------------------------------
+16. GET /chits/{group_id}/cycles/{cycle_number}?status=all|paid|pending&is_extra_auction=false
+    Response: Winner payout status, collection progress summary (paid_count, 
+    total_collected_amount, total_expected_amount), and per-ticket installments[].
+
+17. GET /chits/{group_id}/cycles/{cycle_number}/upi-intent?purpose=MEMBER_PAY|WINNER_PAYOUT
+    Response:
+    {
+      "purpose": "MEMBER_PAY",
+      "payee_name": "Ramesh Kumar",
+      "payee_vpa": "ramesh@okicici",
+      "amount": "4500.00",
+      "transaction_note": "LakshmiGold-M4-T02",
+      "upi_uri": "upi://pay?pa=ramesh%40okicici&pn=Ramesh%20Kumar&am=4500.00&cu=INR&tn=LakshmiGold-M4-T02"
+    }
+
+18. POST /installments/{installment_id}/mark-paid (Organizer or Ticket Owner)
+    Request:
+    {
+      "payment_mode": "UPI_MANUAL",
+      "paid_via_vpa": "venkat.wife@okaxis",
+      "utr_reference": "634599887766",
+      "learn_vpa": true
+    }
+    Execution: Marks installment PAID, appends paid_via_vpa to users.vpas if 
+    learn_vpa is true (up to 5 VPAs), and completes cycle if all dues + payout 
+    are settled.
+
+19. POST /chits/{group_id}/cycles/{cycle_number}/match-vpa (Organizer)
+    Request:
+    {
+      "transactions": [
+        {
+          "payer_vpa": "9123456780@ybl",
+          "amount": 4500.00,
+          "utr_reference": "634512987012",
+          "paid_at": "2026-12-11T09:30:00Z"
+        }
+      ]
+    }
+    Response: { "matched_count": 1, "unmatched_count": 0, "matched": [...], "unmatched": [...] }
+
+20. POST /chits/{group_id}/cycles/{cycle_number}/payout (Organizer)
+    Request:  { "payout_utr": "634588776655" }
+    Response: Marks monthly_cycles.payout_status = "PAID" and transitions 
+    cycle_status to "COMPLETED" if all member installments are PAID.
+
+21. GET /passbook (Bearer JWT)
+    Response: Chronological ledger of all installments paid, dividends earned, 
+    and auction payouts received/disbursed across all user's chit groups.
+
+
+5. HTTP STATUS CODES
+--------------------------------------------------------------------------------
+- 200 OK / 201 Created / 204 No Content : Request succeeded.
+- 400 Bad Request         : Business rule violation (bid < min_auction_amount, 
+                            insufficient surplus pool, missing recipient VPA).
+- 401 Unauthorized        : Missing, invalid, or expired Bearer JWT.
+- 403 Forbidden           : Non-owner attempting an Organizer-only action.
+- 404 Not Found           : Resource ID not found.
+- 409 Conflict            : Duplicate cycle auction, duplicate ticket number, 
+                            already-paid installment, or duplicate UTR.
+- 422 Unprocessable Entity: Pydantic validation error (math mismatch, invalid 
+                            phone/VPA format).
+================================================================================
