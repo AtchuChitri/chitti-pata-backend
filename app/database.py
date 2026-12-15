@@ -15,6 +15,10 @@ def _prepare_url(raw_url: str) -> tuple[str, dict]:
     - postgres:// / postgresql:// -> postgresql+asyncpg://
     - drops sslmode / channel_binding (asyncpg rejects them) and enables SSL via connect_args
     """
+    raw_url = raw_url.strip()
+    if raw_url.startswith("psql"):  # Neon's "copy" box gives: psql 'postgresql://...'
+        raw_url = raw_url[4:].strip()
+    raw_url = raw_url.strip("'\"").strip()
     parts = urlsplit(raw_url)
     scheme = parts.scheme
     if scheme in ("postgres", "postgresql"):
